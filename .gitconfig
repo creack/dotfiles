@@ -1,6 +1,7 @@
 [user]
   name  = Guillaume J. Charmes
   email = git+guillaume@charmes.net
+	useConfigOnly = true
 
 [init]
   defaultBranch = main
@@ -74,7 +75,7 @@
 
 # Use SSH for hosts where we push.
 [url "git@github.com:"]
-  insteadOf = https://github.com/
+	insteadOf = https://github.com/
 [url "git@gitlab.com:"]
   insteadOf = https://gitlab.com/
 
@@ -84,6 +85,21 @@
   process  = git-lfs filter-process
   required = true
 
+# Work identity: override email under ~/projects/future-research/.
+[includeIf "gitdir:~/projects/future-research/"]
+  path = ~/.gitconfig-future
+
 # Per-host overrides (untracked: signing key, alternate identity).
 [include]
   path = ~/.gitconfig.local
+[credential "https://github.com"]
+	helper = 
+	helper = !/opt/homebrew/bin/gh auth git-credential
+[credential "https://gist.github.com"]
+	helper = 
+	helper = !/opt/homebrew/bin/gh auth git-credential
+[safe]
+	directory = /Users/guillaume/actions-runner/bbrouter/_work/bbrouter/bbrouter
+	directory = /Users/guillaume/actions-runner/bbrouter/_work/bbrouter/bbrouter
+	directory = /Users/guillaume/actions-runner/bbrouter/_work/bbrouter/bbrouter
+	directory = /Users/guillaume/actions-runner/bbrouter/_work/bbrouter/bbrouter

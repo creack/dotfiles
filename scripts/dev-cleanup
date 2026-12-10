@@ -1,0 +1,113 @@
+#!/bin/zsh
+# dev-cleanup: keeps the internal disk from filling up with agent leftovers.
+# Run daily by ~/Library/LaunchAgents/local.dev-cleanup.plist; pass -n for a dry run.
+#
+# What it removes, and what it never touches:
+#   Claude      session scratch dirs in /private/tmp/claude-$UID idle for 3 days;
+#               ~/Library/Caches/claude-cli-nodejs files older than 14 days.
+#               Never ~/.claude (transcripts follow cleanupPeriodDays).
+#   Codex       ~/.codex/tmp and .tmp entries older than 3 days; all but the
+#               newest 2 standalone releases. Never sessions or history.
+#   /tmp        mktemp-style dirs (name.XXXXXX) and jsii-runtime.* idle for 3 days.
+#   Git         linked worktrees idle for 7 days that are clean (no changes,
+#               no untracked files), unlocked, and whose HEAD is on a remote
+#               branch, i.e. pushed. Branches are kept. Then `git worktree prune`.
+#   Go          build cache and golangci-lint cache once over 10 GB.
+#   Docker      unused images, stopped containers, networks and build cache
+#               older than 7 days. Never volumes, and never anything labelled
+#               io.charmes.keep=true (Nginx Proxy Manager, BBRouter's dev
+#               Postgres). Never change Docker Desktop's disk size from here or
+#               anywhere: lowering it recreates Docker.raw empty, which erased
+#               every container and volume on 2026-11-26.
+#   Homebrew    `brew cleanup`.
+
+set -u
+setopt null_glob
+
+DRY=0
+[[ ${1:-} == -n ]] && DRY=1
+LOG_DIR=$HOME/Library/Logs/dev-cleanup
+mkdir -p $LOG_DIR
+LOG=$LOG_DIR/$(date +%F).log
+exec > >(tee -a $LOG) 2>&1
+export PATH=/opt/homebrew/bin:/usr/local/bin:$HOME/go/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
+say() { print -r -- "$(date +%T) $*"; }
+free_gb() { df -g /System/Volumes/Data | awk 'NR==2{print $4}'; }
+
+# idle DIR DAYS: true when nothing under DIR changed in the last DAYS days.
+idle() { [[ -z $(find $1 -newermt "-$2 days" -print -quit 2>/dev/null) ]]; }
+
+zap() {
+  local p=$1 why=$2
+  if (( DRY )); then say "would remove ($why): $p ($(du -sh $p 2>/dev/null | cut -f1))"; return; fi
+  say "remove ($why): $p ($(du -sh $p 2>/dev/null | cut -f1))"
+  rm -rf $p 2>/dev/null || { chmod -R u+w $p 2>/dev/null; rm -rf $p; }
+}
+
+say "start, free $(free_gb) GB, dry run $DRY"
+
+# Claude scratch: /private/tmp/claude-UID/<project>/<session>.
+for d in /private/tmp/claude-$UID/*/*(/); do
+  idle $d 3 && zap $d "claude scratch idle 3d"
+done
+for d in /private/tmp/claude-$UID/*(/); do
+  [[ -z $(ls -A $d) ]] && { (( DRY )) || rmdir $d; }
+done
+(( DRY )) || find $HOME/Library/Caches/claude-cli-nodejs -type f -mtime +14 -delete 2>/dev/null
+
+# Codex.
+for d in $HOME/.codex/tmp/* $HOME/.codex/.tmp/*; do
+  idle $d 3 && zap $d "codex tmp idle 3d"
+done
+rel=($HOME/.codex/packages/standalone/releases/*(/om))
+for d in ${rel[3,-1]}; do zap $d "old codex release"; done
+
+# mktemp checkouts in /tmp.
+for d in /private/tmp/*.??????*(/) /private/tmp/jsii-runtime.*(/); do
+  [[ -O $d ]] || continue
+  idle $d 3 && zap $d "tmp dir idle 3d"
+done
+
+# Git worktrees: every repo under ~/projects and ~/.t3/worktrees.
+for git in $HOME/projects/*/.git(/) $HOME/projects/*/*/.git(/); do
+  repo=${git:h}
+  git -C $repo worktree list --porcelain | awk '/^worktree /{print substr($0,10)}' | tail -n +2 |
+  while read -r wt; do
+    [[ -d $wt ]] || continue
+    [[ $wt == */.clusa/worktrees/* ]] && continue  # Clusa manages its own
+    [[ -f $(git -C $wt rev-parse --git-dir 2>/dev/null)/locked ]] && continue
+    idle $wt 7 || continue
+    [[ -n $(git -C $wt status --porcelain 2>/dev/null) ]] && continue
+    [[ -z $(git -C $wt branch -r --contains HEAD 2>/dev/null) ]] && continue
+    if (( DRY )); then say "would remove worktree: $wt"; continue; fi
+    say "remove worktree: $wt ($(du -sh $wt | cut -f1))"
+    git -C $repo worktree remove $wt || say "  failed, kept"
+  done
+  (( DRY )) || git -C $repo worktree prune
+done
+
+# Go and lint caches.
+gocache=$(go env GOCACHE 2>/dev/null)
+if [[ -n $gocache && -d $gocache ]] && (( $(du -sk $gocache | cut -f1) > 10*1024*1024 )); then
+  say "go build cache over 10 GB"; (( DRY )) || go clean -cache
+fi
+lint=$HOME/Library/Caches/golangci-lint
+if [[ -d $lint ]] && (( $(du -sk $lint | cut -f1) > 10*1024*1024 )); then
+  zap $lint "golangci-lint cache over 10 GB"
+fi
+
+# Docker, only when the daemon is up.
+if docker info >/dev/null 2>&1; then
+  if (( DRY )); then docker system df
+  else
+    docker system prune -af --filter until=168h --filter label!=io.charmes.keep=true
+    docker builder prune -af --filter until=168h
+  fi
+fi
+
+# Homebrew.
+if (( DRY )); then brew cleanup -n 2>/dev/null | tail -1; else brew cleanup >/dev/null 2>&1; fi
+
+say "done, free $(free_gb) GB"
+find $LOG_DIR -name '*.log' -mtime +30 -delete

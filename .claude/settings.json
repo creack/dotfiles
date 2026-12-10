@@ -1,11 +1,25 @@
 {
+  "permissions": {
+    "defaultMode": "auto"
+  },
+  "enabledPlugins": {
+    "gopls-lsp@claude-plugins-official": true
+  },
   "theme": "dark",
+  "preferredNotifChannel": "auto",
+  "autoCompactEnabled": true,
   "remoteControlAtStartup": true,
+  "inputNeededNotifEnabled": true,
   "agentPushNotifEnabled": true,
+  "skipAutoPermissionPrompt": true,
   "mcpServers": {
     "playwright": {
       "command": "npx",
-      "args": ["-y", "@playwright/mcp@latest"]
+      "args": [
+        "-y",
+        "@playwright/mcp@latest"
+      ]
     }
-  }
+  },
+  "skipWorkflowUsageWarning": true
 }

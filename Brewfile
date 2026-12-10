@@ -8,6 +8,7 @@ brew "zsh-syntax-highlighting"
 
 # Terminal multiplexer
 brew "tmux"
+brew "mosh"
 
 # Editor
 brew "emacs"
@@ -29,6 +30,9 @@ brew "fzf"
 # Crypto / network
 brew "gnupg"
 
+# Build
+brew "pkgconf"        # provides pkg-config: .pc metadata for compiling native deps
+
 # Languages / toolchains
 brew "go"
 brew "gopls"
@@ -42,5 +46,5 @@ brew "awscli"
 # Pretty
 brew "vivid"          # LS_COLORS generator
 
-# Casks
-cask "claude-code"
+# NOTE: claude-code is intentionally NOT installed via brew (cask lags behind).
+# It's installed through scripts/install-claude.sh (official installer).

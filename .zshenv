@@ -26,6 +26,13 @@ typeset -U path
 path=(
   $HOME/.local/bin
   $HOME/go/bin
+  /opt/homebrew/bin
   $path
 )
 export PATH
+
+# Non-interactive shells (scripts, agents) skip .zshrc, so point them at the
+# fixed ssh-agent socket that .zshrc keeps alive.
+if [[ -O ~/.ssh/id_ed25519 && -S ~/.ssh/agent/sock ]]; then
+  export SSH_AUTH_SOCK="$HOME/.ssh/agent/sock"
+fi

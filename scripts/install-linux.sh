@@ -12,6 +12,7 @@ APT_PACKAGES=(
   curl
   ca-certificates
   build-essential
+  pkg-config
   ripgrep
   fd-find
   fzf

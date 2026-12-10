@@ -63,7 +63,8 @@ run `make links`.
 
 - `make install`       — packages + symlinks
 - `make links`         — symlinks only
-- `make packages`      — brew bundle (macOS) or apt install (Linux)
+- `make packages`      — brew bundle (macOS) or apt install (Linux); also installs Claude Code
+- `make upgrade-claude`— install/upgrade Claude Code to the latest release
 - `make update-skills` — re-fetch vendored Claude Code skills from upstream
 - `make status`        — report which dotfiles are linked / shadowed / missing
 - `make clean`         — remove symlinks pointing at this repo

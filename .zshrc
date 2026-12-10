@@ -1,3 +1,4 @@
+export PATH="$PATH:/opt/homebrew/bin"
 # Interactive zsh config.
 # Profile startup with: ZPROF=1 zsh -ic exit
 [[ -n "$ZPROF" ]] && zmodload zsh/zprof
@@ -12,7 +13,8 @@
 #   - running inside VS Code / Cursor    ($TERM_PROGRAM=vscode for both)
 #   - the escape-hatch file is present   (~/.notmux)
 #   - tmux isn't installed
-if [[ -z "$TMUX" && -z "$INSIDE_EMACS" && "$TERM_PROGRAM" != "vscode" && ! -f "$HOME/.notmux" ]] && (( $+commands[tmux] )); then
+#   - stdin/stdout isn't a terminal      (GUI apps probing `zsh -ilc` for PATH)
+if [[ -t 0 && -t 1 && -z "$TMUX" && -z "$INSIDE_EMACS" && "$TERM_PROGRAM" != "vscode" && ! -f "$HOME/.notmux" ]] && (( $+commands[tmux] )); then
   if tmux ls &>/dev/null; then
     exec tmux attach
   else

@@ -43,9 +43,16 @@ ifeq ($(UNAME_S),Darwin)
 else
 	$(PWD)/scripts/install-linux.sh
 endif
+	$(MAKE) upgrade-claude
 
 .PHONY: brew
 brew: packages ## Alias for `packages` (legacy).
+
+# claude-code is installed via the official installer, not brew (the cask lags
+# behind). The installer always fetches the latest, so this also upgrades.
+.PHONY: upgrade-claude
+upgrade-claude: ## Install or upgrade Claude Code to the latest release.
+	curl -fsSL https://claude.ai/install.sh | bash
 
 .PHONY: update-skills
 update-skills: ## Re-fetch vendored .claude/skills/* from upstream sources.

@@ -36,3 +36,5 @@ coverage/
 .claude/
 .tmp/
 tmp/
+
+**/.claude/settings.local.json

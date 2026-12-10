@@ -1,0 +1,289 @@
+#!/bin/bash
+# Snapshot the running tmux server (sessions, windows, panes, cwd, layout) and
+# bring it back after a reboot, resuming every Claude Code session in place
+# with the name it had.
+#
+#   tmux-resume save              write a snapshot (no-op if tmux isn't running)
+#   tmux-resume restore [--dry-run]
+#   tmux-resume show              print the latest snapshot as a table
+#   tmux-resume install           launchd agent: `save` every 5 minutes
+#   tmux-resume uninstall
+#
+# Claude panes are found by walking each live `claude` process up to the tmux
+# pane that owns it, via ~/.claude/sessions/<pid>.json (session id + name).
+# Names set with /rename are already persisted by Claude Code; auto-derived
+# ones (plain `claude` invocations, e.g. "creack-e7") are not, so restore
+# passes --name explicitly for every pane.
+#
+# Non-Claude panes come back as a shell in the saved cwd; the command that was
+# running (ssh, go, ping, ...) is listed by `show` but not re-run.
+#
+# TMUX_RESUME_CLAUDE_CMD overrides the resume command (default: claude).
+
+set -euo pipefail
+
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-resume"
+SNAPSHOT="$STATE_DIR/last.json"
+CLAUDE_SESSIONS_DIR="$HOME/.claude/sessions"
+CLAUDE_CMD="${TMUX_RESUME_CLAUDE_CMD:-claude}"
+LAUNCHD_LABEL="net.charmes.tmux-resume"
+LAUNCHD_PLIST="$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist"
+KEEP=10
+
+log() { printf '%s\n' "$*" >&2; }
+die() { log "tmux-resume: $*"; exit 1; }
+
+need() { command -v "$1" >/dev/null 2>&1 || die "missing dependency: $1"; }
+
+# ---------------------------------------------------------------------------
+# save
+# ---------------------------------------------------------------------------
+
+# Print "<pane_pid>\t<sessionId>\t<name>\t<nameSource>" for every live
+# interactive claude whose ancestor chain reaches one of the given pane pids.
+claude_by_pane() {
+  local pane_pids=" $1 "
+  local f pid p pp
+  for f in "$CLAUDE_SESSIONS_DIR"/*.json; do
+    [ -e "$f" ] || continue
+    pid=$(basename "$f" .json)
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    kill -0 "$pid" 2>/dev/null || continue
+    p=$pid
+    while [ "$p" -gt 1 ]; do
+      pp=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+      [ -n "$pp" ] || break
+      case "$pane_pids" in
+        *" $pp "*)
+          jq -r --arg pane "$pp" \
+            'select(.kind == "interactive")
+             | [$pane, .sessionId, (.name // ""), (.nameSource // "")] | @tsv' "$f"
+          break
+          ;;
+      esac
+      p=$pp
+    done
+  done
+}
+
+do_save() {
+  need tmux; need jq
+  tmux list-sessions >/dev/null 2>&1 || { log "tmux-resume: no tmux server, nothing saved"; exit 0; }
+
+  local panes_tsv claude_tsv
+  panes_tsv=$(tmux list-panes -a -F \
+    '#{session_name}|;|#{window_index}|;|#{window_name}|;|#{automatic-rename}|;|#{window_layout}|;|#{window_active}|;|#{pane_index}|;|#{pane_active}|;|#{pane_pid}|;|#{pane_current_path}|;|#{pane_current_command}')
+  [ -n "$panes_tsv" ] || { log "tmux-resume: no panes, nothing saved"; exit 0; }
+
+  claude_tsv=$(claude_by_pane "$(printf '%s\n' "$panes_tsv" | awk -F'\\|;\\|' '{print $9}' | tr '\n' ' ')")
+
+  mkdir -p "$STATE_DIR"
+  local tmp="$SNAPSHOT.tmp.$$"
+  # shellcheck disable=SC2064  # expand now: tmp is local to this function
+  trap "rm -f '$tmp'" EXIT
+  jq -n --arg panes "$panes_tsv" --arg claude "$claude_tsv" '
+    def rows($s; $sep): $s | split("\n") | map(select(length > 0) | split($sep));
+    (rows($claude; "\t") | map({key: .[0], value: {sessionId: .[1], name: .[2], nameSource: .[3]}}) | from_entries) as $claude
+    | {
+        savedAt: (now | todate),
+        sessions: (
+          rows($panes; "|;|")
+          | map({
+              session: .[0], windowIndex: (.[1] | tonumber), windowName: .[2],
+              autoRename: (.[3] == "1"), layout: .[4], windowActive: (.[5] == "1"),
+              paneIndex: (.[6] | tonumber), paneActive: (.[7] == "1"),
+              panePid: .[8], cwd: .[9], command: .[10]
+            })
+          | group_by(.session)
+          | map({
+              name: .[0].session,
+              windows: (
+                group_by(.windowIndex)
+                | map({
+                    index: .[0].windowIndex,
+                    name: .[0].windowName,
+                    autoRename: .[0].autoRename,
+                    layout: .[0].layout,
+                    active: .[0].windowActive,
+                    panes: (sort_by(.paneIndex) | map({
+                      index: .paneIndex,
+                      active: .paneActive,
+                      cwd: .cwd,
+                      command: .command,
+                      claude: ($claude[.panePid] // null)
+                    }))
+                  })
+              )
+            })
+        )
+      }' >"$tmp"
+  mv "$tmp" "$SNAPSHOT"
+  cp "$SNAPSHOT" "$STATE_DIR/$(date +%Y%m%d-%H%M%S).json"
+  ls -1t "$STATE_DIR"/[0-9]*.json 2>/dev/null | tail -n +$((KEEP + 1)) | xargs rm -f --
+
+  local ns nw np nc
+  read -r ns nw np nc < <(jq -r '[
+      (.sessions | length),
+      ([.sessions[].windows[]] | length),
+      ([.sessions[].windows[].panes[]] | length),
+      ([.sessions[].windows[].panes[] | select(.claude != null)] | length)
+    ] | @tsv' "$SNAPSHOT")
+  log "tmux-resume: saved $ns sessions, $nw windows, $np panes ($nc claude) -> $SNAPSHOT"
+}
+
+# ---------------------------------------------------------------------------
+# restore
+# ---------------------------------------------------------------------------
+
+DRY_RUN=0
+run() {
+  if [ "$DRY_RUN" = 1 ]; then
+    printf '  '; printf '%q ' "$@"; printf '\n'
+  else
+    "$@"
+  fi
+}
+
+restore_session() {
+  local sname=$1
+  if tmux has-session -t "=$sname" 2>/dev/null; then
+    log "skip session '$sname' (already exists)"
+    return 0
+  fi
+  log "session '$sname'"
+
+  local first=1 widx wname wauto wlayout wactive wcols wrows
+  local widx_active=""
+  while IFS=$'\t' read -r widx wname wauto wlayout wactive; do
+    local target="$sname:$widx"
+    [ "$wactive" = true ] && widx_active=$widx
+
+    # Panes in index order; the first one seeds the window.
+    local pidx pactive pcwd psid pname pindex_active="" n=0
+    while IFS=$'\t' read -r pidx pactive pcwd _ psid pname; do
+      [ -d "$pcwd" ] || { log "  cwd missing, using \$HOME: $pcwd"; pcwd=$HOME; }
+      [ "$pactive" = true ] && pindex_active=$pidx
+      if [ "$n" = 0 ]; then
+        if [ "$first" = 1 ]; then
+          wcols=${wlayout#*,}; wcols=${wcols%%x*}
+          wrows=${wlayout#*x}; wrows=${wrows%%,*}
+          run tmux new-session -d -s "$sname" -c "$pcwd" -x "$wcols" -y "$wrows"
+          # new-session always creates at base-index; move if the snapshot differs.
+          local base; base=$(tmux show-option -gv base-index 2>/dev/null || echo 0)
+          [ "$widx" != "$base" ] && run tmux move-window -s "$sname:$base" -t "$target"
+          first=0
+        else
+          run tmux new-window -d -t "$target" -c "$pcwd"
+        fi
+      else
+        run tmux split-window -d -t "$target" -c "$pcwd"
+      fi
+      if [ -n "$psid" ]; then
+        local cmd="$CLAUDE_CMD --resume $psid"
+        [ -n "$pname" ] && cmd="$cmd --name $(printf '%q' "$pname")"
+        run tmux send-keys -t "$target.$pidx" "$cmd" Enter
+      fi
+      n=$((n + 1))
+    done < <(jq -r --arg s "$sname" --argjson w "$widx" '
+      .sessions[] | select(.name == $s) | .windows[] | select(.index == $w)
+      | .panes[] | [.index, .active, .cwd, .command, (.claude.sessionId // ""), (.claude.name // "")] | @tsv' "$SNAPSHOT")
+
+    [ "$n" -gt 1 ] && run tmux select-layout -t "$target" "$wlayout"
+    [ "$wauto" = false ] && run tmux rename-window -t "$target" "$wname"
+    [ -n "$pindex_active" ] && run tmux select-pane -t "$target.$pindex_active"
+  done < <(jq -r --arg s "$sname" '
+    .sessions[] | select(.name == $s) | .windows[]
+    | [.index, .name, .autoRename, .layout, .active] | @tsv' "$SNAPSHOT")
+
+  [ -n "$widx_active" ] && run tmux select-window -t "$sname:$widx_active"
+  return 0
+}
+
+do_restore() {
+  need tmux; need jq
+  [ -f "$SNAPSHOT" ] || die "no snapshot at $SNAPSHOT (run 'tmux-resume save' first)"
+  [ "$DRY_RUN" = 1 ] && log "dry run: commands that would be executed"
+  log "snapshot from $(jq -r .savedAt "$SNAPSHOT")"
+
+  local sname
+  while IFS= read -r sname; do
+    restore_session "$sname"
+  done < <(jq -r '.sessions[].name' "$SNAPSHOT")
+
+  if [ "$DRY_RUN" = 0 ]; then
+    log "done. attach with: tmux attach -t <session>"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# show
+# ---------------------------------------------------------------------------
+
+do_show() {
+  need jq
+  [ -f "$SNAPSHOT" ] || die "no snapshot at $SNAPSHOT"
+  echo "snapshot: $SNAPSHOT ($(jq -r .savedAt "$SNAPSHOT"))"
+  echo
+  jq -r '
+    .sessions[] as $s | $s.windows[] as $w | $w.panes[]
+    | [ "\($s.name):\($w.index).\(.index)",
+        (if .claude then "claude:\(.claude.name)" else .command end),
+        (.cwd | sub("^\($ENV.HOME)"; "~")) ]
+    | @tsv' "$SNAPSHOT" | column -t -s $'\t'
+}
+
+# ---------------------------------------------------------------------------
+# launchd
+# ---------------------------------------------------------------------------
+
+do_install() {
+  local self; self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+  mkdir -p "$(dirname "$LAUNCHD_PLIST")" "$STATE_DIR"
+  cat >"$LAUNCHD_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LAUNCHD_LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>$self</string><string>save</string></array>
+  <key>StartInterval</key><integer>300</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>$STATE_DIR/launchd.log</string>
+  <key>StandardErrorPath</key><string>$STATE_DIR/launchd.log</string>
+</dict>
+</plist>
+EOF
+  launchctl bootout "gui/$(id -u)/$LAUNCHD_LABEL" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$LAUNCHD_PLIST"
+  log "installed $LAUNCHD_PLIST (saves every 5 min, log: $STATE_DIR/launchd.log)"
+}
+
+do_uninstall() {
+  launchctl bootout "gui/$(id -u)/$LAUNCHD_LABEL" 2>/dev/null || true
+  rm -f "$LAUNCHD_PLIST"
+  log "removed $LAUNCHD_LABEL"
+}
+
+# ---------------------------------------------------------------------------
+
+usage() { sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+  save) do_save ;;
+  restore)
+    for a in "$@"; do
+      case "$a" in
+        --dry-run|-n) DRY_RUN=1 ;;
+        *) die "unknown flag: $a" ;;
+      esac
+    done
+    do_restore ;;
+  show) do_show ;;
+  install) do_install ;;
+  uninstall) do_uninstall ;;
+  *) usage ;;
+esac

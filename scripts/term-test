@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# term-test — probe terminal rendering capabilities.
+#
+# Walks through SGR attributes, palette colors, 256-color cube, 24-bit
+# truecolor gradient, and a few less common escapes (curly/colored
+# underline, overline, strikethrough, blink, conceal). What renders
+# tells you what your terminal actually supports.
+
+set -u
+
+# ── ANSI helpers ──────────────────────────────────────────────────────────
+ESC=$'\033'
+CSI="${ESC}["
+RESET="${CSI}0m"
+
+sgr()   { printf '%s%sm' "$CSI" "$1"; }
+label() { printf '%s%s%s' "$(sgr '1;38;5;39')" "$1" "$RESET"; }
+
+hr() {
+    local cols=${COLUMNS:-$(tput cols 2>/dev/null || echo 80)}
+    printf '%s\n' "${CSI}38;5;240m$(printf '─%.0s' $(seq 1 "$cols"))$RESET"
+}
+
+section() {
+    printf '\n'
+    hr
+    printf '  %s\n' "$(label "$1")"
+    hr
+}
+
+# ── Environment ────────────────────────────────────────────────────────────
+section "Environment"
+printf '  TERM            = %s\n' "${TERM:-}"
+printf '  COLORTERM       = %s\n' "${COLORTERM:-}"
+printf '  TERM_PROGRAM    = %s %s\n' "${TERM_PROGRAM:-}" "${TERM_PROGRAM_VERSION:-}"
+printf '  tput colors     = %s\n' "$(tput colors 2>/dev/null || echo '?')"
+printf '  size            = %sx%s\n' \
+    "$(tput cols 2>/dev/null || echo '?')" \
+    "$(tput lines 2>/dev/null || echo '?')"
+
+# ── SGR text attributes ───────────────────────────────────────────────────
+section "Text attributes (SGR)"
+attrs=(
+    "1|bold"
+    "2|dim / faint"
+    "3|italic"
+    "4|underline"
+    "21|double underline"
+    "4:3|curly underline"
+    "4:4|dotted underline"
+    "4:5|dashed underline"
+    "53|overline"
+    "5|blink (slow)"
+    "6|blink (rapid)"
+    "7|reverse video"
+    "9|strikethrough"
+    "1;3|bold + italic"
+    "1;4;3|bold italic underline"
+)
+for entry in "${attrs[@]}"; do
+    code=${entry%%|*}
+    name=${entry#*|}
+    printf '  %-28s ' "$name"
+    printf '%s%sm%s%s\n' "$CSI" "$code" "The quick brown fox" "$RESET"
+done
+
+printf '  %-28s ' "conceal / hidden"
+printf '%s8m[%s]%s ← should be invisible\n' "$CSI" "secret content" "$RESET"
+
+# ── Colored underlines (kitty/iTerm/Wezterm extension) ────────────────────
+section "Colored underlines"
+for c in 196 208 220 46 51 27 129; do
+    printf '%s4m%s58;5;%dmunderline %3d%s ' "$CSI" "$CSI" "$c" "$c" "$RESET"
+done
+printf '\n'
+printf '%s4:3m%s58;2;255;80;120mcurly + truecolor underline%s\n' \
+    "$CSI" "$CSI" "$RESET"
+
+# ── 16 basic colors ───────────────────────────────────────────────────────
+section "16-color palette"
+printf '  fg: '
+for i in {30..37}; do printf '%s%sm  %d  %s' "$CSI" "$i" "$i" "$RESET"; done
+printf '\n  fg: '
+for i in {90..97}; do printf '%s%sm  %d  %s' "$CSI" "$i" "$i" "$RESET"; done
+printf '\n  bg: '
+for i in {40..47}; do printf '%s%sm  %d  %s' "$CSI" "$i" "$i" "$RESET"; done
+printf '\n  bg: '
+for i in {100..107}; do printf '%s%sm  %d  %s' "$CSI" "$i" "$i" "$RESET"; done
+printf '\n'
+
+# ── 256-color cube ────────────────────────────────────────────────────────
+section "256-color palette"
+# system colors 0-15
+printf '  system  '
+for i in {0..15}; do
+    printf '%s48;5;%dm %3d %s' "$CSI" "$i" "$i" "$RESET"
+    (( (i + 1) % 8 == 0 )) && printf '\n          '
+done
+printf '\n'
+
+# 6×6×6 cube (16-231)
+printf '  cube\n'
+for g in 0 1 2 3 4 5; do
+    printf '    '
+    for r in 0 1 2 3 4 5; do
+        for b in 0 1 2 3 4 5; do
+            i=$((16 + r*36 + g*6 + b))
+            printf '%s48;5;%dm   %s' "$CSI" "$i" "$RESET"
+        done
+        printf ' '
+    done
+    printf '\n'
+done
+
+# grayscale 232-255
+printf '  gray    '
+for i in {232..255}; do
+    printf '%s48;5;%dm   %s' "$CSI" "$i" "$RESET"
+done
+printf '\n'
+
+# ── 24-bit truecolor gradient ─────────────────────────────────────────────
+section "24-bit truecolor"
+width=${COLUMNS:-$(tput cols 2>/dev/null || echo 80)}
+(( width > 4 )) && width=$((width - 4))
+
+gradient() {
+    local name=$1 ; shift
+    printf '  %-10s ' "$name"
+    for ((x = 0; x < width; x++)); do
+        local t=$((x * 255 / (width - 1)))
+        "$@" "$t"
+    done
+    printf '\n'
+}
+
+red()   { printf '%s48;2;%d;0;0m %s' "$CSI" "$1" "$RESET"; }
+green() { printf '%s48;2;0;%d;0m %s' "$CSI" "$1" "$RESET"; }
+blue()  { printf '%s48;2;0;0;%dm %s' "$CSI" "$1" "$RESET"; }
+gray()  { printf '%s48;2;%d;%d;%dm %s' "$CSI" "$1" "$1" "$1" "$RESET"; }
+rainbow() {
+    local h=$(( $1 * 360 / 255 ))
+    local r=0 g=0 b=0
+    if   (( h <  60 )); then r=255; g=$(( h * 255 / 60 ))
+    elif (( h < 120 )); then r=$(( (120 - h) * 255 / 60 )); g=255
+    elif (( h < 180 )); then g=255; b=$(( (h - 120) * 255 / 60 ))
+    elif (( h < 240 )); then g=$(( (240 - h) * 255 / 60 )); b=255
+    elif (( h < 300 )); then r=$(( (h - 240) * 255 / 60 )); b=255
+    else                     r=255; b=$(( (360 - h) * 255 / 60 ))
+    fi
+    printf '%s48;2;%d;%d;%dm %s' "$CSI" "$r" "$g" "$b" "$RESET"
+}
+
+gradient "red"     red
+gradient "green"   green
+gradient "blue"    blue
+gradient "gray"    gray
+gradient "rainbow" rainbow
+
+# ── Foreground truecolor sample text ──────────────────────────────────────
+printf '\n  '
+msg="The quick brown fox jumps over the lazy dog"
+len=${#msg}
+for ((i = 0; i < len; i++)); do
+    t=$(( i * 255 / (len > 1 ? len - 1 : 1) ))
+    # Rainbow on the fg.
+    h=$(( t * 360 / 255 ))
+    # Reuse logic via a temporary subshell write — simpler: pick from cube.
+    r=0; g=0; b=0
+    if   (( h <  60 )); then r=255; g=$(( h * 255 / 60 ))
+    elif (( h < 120 )); then r=$(( (120 - h) * 255 / 60 )); g=255
+    elif (( h < 180 )); then g=255; b=$(( (h - 120) * 255 / 60 ))
+    elif (( h < 240 )); then g=$(( (240 - h) * 255 / 60 )); b=255
+    elif (( h < 300 )); then r=$(( (h - 240) * 255 / 60 )); b=255
+    else                     r=255; b=$(( (360 - h) * 255 / 60 ))
+    fi
+    printf '%s1;38;2;%d;%d;%dm%s%s' "$CSI" "$r" "$g" "$b" "${msg:i:1}" "$RESET"
+done
+printf '\n'
+
+# ── Cursor shapes (DECSCUSR) ──────────────────────────────────────────────
+section "Cursor shapes (visual check — look at the cursor)"
+shapes=(
+    "0|default"
+    "1|blinking block"
+    "2|steady block"
+    "3|blinking underline"
+    "4|steady underline"
+    "5|blinking bar"
+    "6|steady bar"
+)
+for entry in "${shapes[@]}"; do
+    code=${entry%%|*}
+    name=${entry#*|}
+    printf '  %-22s ' "$name"
+    printf '%s%d q' "$CSI" "$code"
+    # Give the user a beat to see the cursor shape change.
+    sleep 0.4
+    printf '\n'
+done
+# Restore default.
+printf '%s0 q' "$CSI"
+
+# ── Unicode rendering sanity check ────────────────────────────────────────
+section "Unicode / emoji / box drawing"
+printf '  Box       ┌─┬─┐  ╔═╦═╗  ╭─┬─╮\n'
+printf '            │ │ │  ║ ║ ║  │ │ │\n'
+printf '            └─┴─┘  ╚═╩═╝  ╰─┴─╯\n'
+printf '  Braille   ⠁⠂⠃⠄⠅⠆⠇⠈⠉⠊⠋⠌⠍⠎⠏⠐⠑⠒⠓⠔⠕⠖⠗⠘⠙⠚⠛⠜⠝⠞⠟\n'
+printf '  Powerline      \n'
+printf '  Math      ∀x ∈ ℝ, ∃ε > 0 : |f(x)−L| < ε   ∑ ∫ ∏ √ ∞ ≈ ≠ ≤ ≥\n'
+printf '  Emoji     🦀 🐙 🚀 🎉 ✨ 🔥 ⚡ 🌈 🦊 🐍   (width: variable)\n'
+printf '  Flags     🇺🇸 🇯🇵 🇫🇷 🇩🇪 🇧🇷 🇰🇷                       (ZWJ test)\n'
+printf '  CJK       你好世界  こんにちは  안녕하세요\n'
+printf '  RTL       مرحبا بالعالم  שלום עולם\n'
+
+printf '\n%sdone.%s\n' "$(sgr 2)" "$RESET"
